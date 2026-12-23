@@ -27,7 +27,7 @@ DB_PATH = Path(os.getenv('DB_PATH', str(ROOT / 'signals.db')))
 SYMBOLS = ('BTCUSDT', 'ETHUSDT')
 LOG = logging.getLogger('market')
 logging.basicConfig(level=logging.INFO)
-STRATEGY_VERSION = '0.13.8'
+STRATEGY_VERSION = '0.13.9'
 STATE = {'updated': None, 'assets': {}, 'macro': {}, 'source_errors': {}, 'wintermute': [], 'decision_log': {}, 'signal_log': {}, 'previous_direction': {}, 'liquidity_monitor': {}, 'liquidity_history': {}, 'observation_candles': {}, 'version': STRATEGY_VERSION, 'etf': {'status':'pending','assets':{},'updated':None}}
 LOCK = asyncio.Lock()
 MACRO_CACHE = {'expires': 0, 'value': {}}
@@ -1703,6 +1703,33 @@ def parse_kraken_futures_candles(payload):
     return sorted(candles,key=lambda x:x['ts'])
 
 
+def futures_flow_evidence(cvd_payload,book_payload,now_s):
+    """Only completed 15M analytics buckets; no invented flow evidence."""
+    wanted=[now_s//900*900-900*i for i in (3,2,1)]
+    out={'status':'UNAVAILABLE','interval_seconds':900,'buckets':3,
+         'analysis_only':True,'source':'Kraken Futures market analytics'}
+    try:
+        cvd=cvd_payload['result']; book=book_payload['result']
+        ci={int(t):i for i,t in enumerate(cvd['timestamp'])}
+        bi={int(t):i for i,t in enumerate(book['timestamp'])}
+        if any(t not in ci or t not in bi for t in wanted):return out
+        d=cvd['data'];bd=book['data']
+        buys=[float(d['buy_volume'][ci[t]]) for t in wanted];sells=[float(d['sell_volume'][ci[t]]) for t in wanted]
+        bids=[float(bd['bid']['liquidity005'][bi[t]]) for t in wanted];asks=[float(bd['ask']['liquidity005'][bi[t]]) for t in wanted]
+        if not all(math.isfinite(x) and x>=0 for x in buys+sells+bids+asks):return out
+        if sum(buys)+sum(sells)<=0 or any(b+a<=0 for b,a in zip(bids,asks)):return out
+        buy,sell=sum(buys),sum(sells)
+        out.update(status='VERIFIED',buy_volume=buy,sell_volume=sell,cvd_delta=buy-sell,
+                   taker_imbalance=(buy-sell)/(buy+sell),
+                   near_book_imbalance=median((b-a)/(b+a) for b,a in zip(bids,asks)),
+                   latest_bucket_open=datetime.fromtimestamp(wanted[-1],timezone.utc).isoformat(),
+                   source_as_of=datetime.fromtimestamp(wanted[-1]+900,timezone.utc).isoformat(),
+                   fetched_at=datetime.now(timezone.utc).isoformat())
+    except (KeyError,TypeError,ValueError,IndexError,AttributeError,OverflowError):
+        pass
+    return out
+
+
 async def fetch_asset_kraken_futures(client,symbol,macro=None):
     """All price-derived indicators, levels and depth from Kraken USD perpetuals."""
     contract='PF_XBTUSD' if symbol=='BTCUSDT' else 'PF_ETHUSD'
@@ -1717,6 +1744,10 @@ async def fetch_asset_kraken_futures(client,symbol,macro=None):
         fetch_json(client,base+'/derivatives/api/v3/orderbook',{'symbol':contract}),
         fetch_json(client,f'{base}/api/charts/v1/trade/{contract}/1m',
                    {'from':now-24*3600}),
+        fetch_json(client,f'{base}/api/charts/v1/analytics/{contract}/cvd',
+                   {'since':now//900*900-4*900,'interval':900},timeout=7),
+        fetch_json(client,f'{base}/api/charts/v1/analytics/{contract}/orderbook',
+                   {'since':now//900*900-4*900,'interval':900},timeout=7),
     ])
     responses=await asyncio.gather(*requests,return_exceptions=True)
     if any(isinstance(x,Exception) for x in responses[:6]):
@@ -1772,6 +1803,26 @@ async def fetch_asset_kraken_futures(client,symbol,macro=None):
     imbalance=(bid_depth-ask_depth)/(bid_depth+ask_depth) if bid_depth+ask_depth else None
     asset['spread_diagnostics']={'best_bid':float(bid),'best_ask':float(ask),'spread_bps':round(spread_bps,3),'fetched_at':fetched_at,'source':contract,'freshness_verified':False}
     attach_strategies(asset,c,k15,k1,k4,kd,spread_bps,imbalance,None)
+    flow=futures_flow_evidence(responses[7],responses[8],now)
+    asset['flow_evidence']=flow
+    verified=flow['status']=='VERIFIED'
+    asset['indicators']=[x for x in asset['indicators'] if x['name']!='Recent Trade Delta (CVD proxy)']
+    asset['indicators'] += [
+        {'name':'Futures CVD (45M)','value':f"{flow['cvd_delta']:+,.3f} units" if verified else None,
+         'signal':score_label(flow['taker_imbalance']*500) if verified else 'UNAVAILABLE',
+         'source':'Kraken 3 closed 15M buckets · research only','source_as_of':flow.get('source_as_of'),'fetched_at':flow.get('fetched_at')},
+        {'name':'Near Order Book Liquidity (45M)','value':f"{flow['near_book_imbalance']*100:+.1f}%" if verified else None,
+         'signal':score_label(flow['near_book_imbalance']*400) if verified else 'UNAVAILABLE',
+         'source':'Kraken nearest published liquidity band · research only','source_as_of':flow.get('source_as_of'),'fetched_at':flow.get('fetched_at')}]
+    if verified:
+        # Compare the fixed hypothesis in shadow. Do not use an unvalidated model to issue journal entries.
+        shadow=independent_v13_decision(k15,k1,k4,price,spread_bps,flow['near_book_imbalance'],flow['taker_imbalance'])
+        side=1 if shadow['direction']=='LONG CANDIDATE' else -1 if shadow['direction']=='SHORT CANDIDATE' else 0
+        confirmed=bool(side and flow['taker_imbalance']*side>=.05 and flow['near_book_imbalance']*side>=-.10)
+        asset['flow_research']={'direction':shadow['direction'] if confirmed else 'NO QUALIFIED SETUP',
+            'score':shadow['signal_score'],'confirmed':confirmed,'status':'SHADOW ONLY — NO VALIDATED PROFITABILITY'}
+    else:
+        asset['flow_research']={'direction':'UNAVAILABLE','confirmed':False,'status':'MISSING VERIFIED FLOW'}
     return asset
 
 
