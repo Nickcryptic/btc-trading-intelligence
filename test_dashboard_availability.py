@@ -66,6 +66,8 @@ class DashboardAvailability(unittest.TestCase):
                     asset=asset_fixture('BTCUSDT')
                     asset['signal_candle_ts']+=n*900_000
                     rows=app.record_signal_log('BTCUSDT',asset,None,[])
+                    with app.open_db() as db:
+                        db.execute("UPDATE signals SET status='TP3 SEEN', coverage='COMPLETE' WHERE id=?",(rows[0]['id'],))
                 self.assertEqual(len(rows),5)
                 self.assertEqual(rows[0]['candle_ts'],1_800_004_500_000)
                 self.assertEqual(rows[-1]['candle_ts'],1_800_000_900_000)
