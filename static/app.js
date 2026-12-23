@@ -259,6 +259,10 @@ async function reconcileBrowserHistory(){
   }));
 }
 function renderSignalLog(){
+  const journalStatus=current?.journal_status;
+  $('journal-status').textContent=journalStatus==='ONLINE'?'Signal journal connected.':
+    journalStatus==='UNAVAILABLE'?'Signal journal unavailable. New entries may not be saved; displayed history may be cached.':
+    'Journal connection pending.';
   $('signal-log-symbol').textContent=selected.startsWith('BTC')?'BTC':'ETH';
   const rows=signalLogRows();
   $('signal-log').innerHTML=rows.length?rows.map(row=>{
@@ -397,3 +401,4 @@ window.addEventListener('online',()=>resumeFeed());
 // A short foreground watchdog handles browsers that skip resume events.
 // It does not poll while the dashboard is hidden.
 setInterval(()=>{if(!document.hidden&&Date.now()-lastFeedRequestAt>=120000)resumeFeed()},15000);
+
