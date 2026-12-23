@@ -12,7 +12,7 @@ let current=null;
 let selectedFvg='15m';
 
 const slowNames = new Set(['200D Moving Average','50D Moving Average','4H Trend','Fear & Greed','Stablecoin Supply (30D)','Bitcoin Halving Cycle']);
-const fastNames = new Set(['1H Momentum','15M Momentum','15M RSI','Order Book Imbalance','Bid/Ask Spread','Recent Trade Delta (CVD proxy)','Support / Resistance','Fair Value Gaps']);
+const fastNames = new Set(['1H Momentum','15M Momentum','15M RSI','Order Book Imbalance','Bid/Ask Spread','Recent Trade Delta (CVD proxy)','Futures CVD (45M)','Near Order Book Liquidity (45M)','Support / Resistance','Fair Value Gaps']);
 const categories = [
   ['BTC vs 200D MA','200D Moving Average'],
   ['Fear & Greed','Fear & Greed'],
@@ -33,7 +33,7 @@ const categories = [
   ['Liquidation Heatmap',null],
   ['Long-Term Holder Behavior',null],
   ['50D MA + Support / Resistance','50D Moving Average'],
-  ['Spot / Futures CVD','Recent Trade Delta (CVD proxy)'],
+  ['Spot / Futures CVD','Futures CVD (45M)'],
   ['Order Book Depth & Spreads','Order Book Imbalance'],
   ['Fair Value Gaps','Fair Value Gaps'],
   ['CME Futures Gaps',null]
@@ -60,7 +60,7 @@ function renderCoverage(asset){
                mapped==='ETF_BTC_TOTAL'?(etfBtc&&typeof etfBtc.total_musd==='number'?{signal:'VERIFIED'}:null):
                indicators.find(x=>x.name===mapped);
     const active=Boolean(item&&item.signal!=='UNAVAILABLE');
-    const proxy=idx===19&&active;
+    const proxy=false;
     if(active)count++;
     const status=active?(mapped==='ETF_IBIT'?('IBIT '+etfFlowFormat(ibit.flow_musd)+' · '+etfBtc.date):mapped==='ETF_BTC_TOTAL'?('BTC '+etfFlowFormat(etfBtc.total_musd)+' · '+etfBtc.date):proxy?'PARTIAL · RECENT TRADES':'LIVE · VERIFIED SOURCE'):(mapped==='ETF_IBIT'?'IBIT DAILY FLOW PENDING':mapped==='ETF_BTC_TOTAL'?'BTC DAILY FLOW PENDING':'NOT YET SOURCED');
     return '<div class="coverage-row"><span>'+String(idx+1).padStart(2,'0')+' · '+htmlSafe(name)+'</span><b class="'+(active?'':'pending')+'">'+status+'</b></div>';
@@ -311,6 +311,8 @@ function renderAsset(asset){
   $('resistance').textContent=usd(asset.resistance);
   $('feed-note').textContent=stale?'Market readings are older than 5 minutes':'Auto-refresh runs when this free instance is awake';
   renderDecision(asset,stale);
+  const flow=asset.flow_research;
+  $('flow-research').textContent=flow?('FLOW RESEARCH · '+flow.direction+' · '+flow.status):'Order-flow research: awaiting verified data.';
   renderStrategies(asset,stale);
   renderIndicators(asset);
   renderZones(asset);
