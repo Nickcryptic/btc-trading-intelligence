@@ -27,13 +27,15 @@ DB_PATH = Path(os.getenv('DB_PATH', str(ROOT / 'signals.db')))
 SYMBOLS = ('BTCUSDT', 'ETHUSDT')
 LOG = logging.getLogger('market')
 logging.basicConfig(level=logging.INFO)
-STRATEGY_VERSION = '0.13.7'
+STRATEGY_VERSION = '0.13.8'
 STATE = {'updated': None, 'assets': {}, 'macro': {}, 'source_errors': {}, 'wintermute': [], 'decision_log': {}, 'signal_log': {}, 'previous_direction': {}, 'liquidity_monitor': {}, 'liquidity_history': {}, 'observation_candles': {}, 'version': STRATEGY_VERSION, 'etf': {'status':'pending','assets':{},'updated':None}}
 LOCK = asyncio.Lock()
 MACRO_CACHE = {'expires': 0, 'value': {}}
 REPLAY_CACHE = {}
 JOURNAL_READY = False
 STATE['journal_status'] = 'PENDING'
+HISTORY_CACHE = {}
+HISTORY_LOCK = asyncio.Lock()
 
 
 class DatabaseConnection:
@@ -429,6 +431,27 @@ TERMINAL_OBSERVATIONS = {'SL SEEN', 'SL AFTER TP1', 'SL AFTER TP2', 'TP3 SEEN',
                          'AMBIGUOUS SL/TP'}
 
 
+def verified_terminal(row):
+    return row.get('status') in TERMINAL_OBSERVATIONS and str(row.get('coverage') or '').startswith('COMPLETE')
+
+
+def needs_full_replay(row):
+    return (row.get('coverage')=='GAP' or row.get('status')=='UNVERIFIED HISTORY'
+            or row.get('status') in TERMINAL_OBSERVATIONS and not verified_terminal(row))
+
+
+def issuance_cursor(row):
+    issued=datetime.fromisoformat(row['ts'].replace('Z','+00:00'))
+    if issued.tzinfo is None:issued=issued.replace(tzinfo=timezone.utc)
+    return ((int(issued.timestamp()*1000)+59999)//60000)*60000
+
+
+def unresolved_history(row,first):
+    return {**row,'status':'UNVERIFIED HISTORY','coverage':'GAP',
+            'checked_until_ms':first,'observed_at':None,'observation_source':None,
+            'verification_note':'Missing candles after issuance; cannot determine whether SL or TP was reached first.'}
+
+
 def reconcile_signal(row, candles, source='Exchange spot · 1M OHLC'):
     """Replay *completed* one-minute bar extremes in time order, with honest gaps.
 
@@ -437,7 +460,7 @@ def reconcile_signal(row, candles, source='Exchange spot · 1M OHLC'):
     price-level observation, not an order fill or a provably ordered trade tape.
     """
     result=dict(row)
-    if result['status'] in TERMINAL_OBSERVATIONS:
+    if verified_terminal(result):
         return result
     try:
         issued=datetime.fromisoformat(result['ts'].replace('Z','+00:00'))
@@ -448,31 +471,29 @@ def reconcile_signal(row, candles, source='Exchange spot · 1M OHLC'):
         result.update(coverage='GAP',verification_note='Invalid signal timestamp; result cannot be reconstructed.')
         return result
     first_full_minute=((issued_ms+59999)//60000)*60000
-    cursor=max(first_full_minute,int(result.get('checked_until_ms') or first_full_minute))
-    gap=result.get('coverage')=='GAP'
-    status='PENDING ENTRY' if result['status']=='EXPIRED / UNRESOLVED' else result['status']
-    activated=status not in ('TRACKING','PENDING ENTRY')
+    reset=needs_full_replay(result)
+    cursor=first_full_minute if reset else max(first_full_minute,int(result.get('checked_until_ms') or first_full_minute))
+    status='PENDING ENTRY' if reset or result['status']=='EXPIRED / UNRESOLVED' else result['status']
+    if reset:
+        result.update(status=status,checked_until_ms=cursor,observed_at=None,observation_source=None)
+    activated=status not in ('TRACKING','PENDING ENTRY','UNVERIFIED HISTORY')
     if not candles:
-        result.update(coverage='GAP' if gap else 'FEED UNAVAILABLE',
-                      verification_note='1-minute candles unavailable; results are not verified.')
+        if reset:
+            return unresolved_history(result,first_full_minute)
+        result.update(coverage='FEED UNAVAILABLE',verification_note='1-minute candles unavailable; no new outcome inferred.')
         return result
     bars=sorted((c for c in candles if isinstance(c.get('ts'),int)),key=lambda c:c['ts'])
     if not bars:
         result.update(coverage='FEED UNAVAILABLE',verification_note='No completed 1-minute candles available.')
         return result
     if cursor<bars[0]['ts']:
-        gap=True
-        cursor=bars[0]['ts']
-    if not result.get('checked_until_ms') and not gap and status=='TRACKING':
-        # Legacy TP1/TP2 sampled milestones can be replayed accurately only
-        # when the full post-issuance minute sequence is still available.
-        status='TRACKING'
+        return unresolved_history(result,first_full_minute)
     for candle in bars:
         start=candle['ts']
         if start<cursor:
             continue
         if start>cursor:
-            gap=True
+            return unresolved_history(result,first_full_minute)
         high,low=candle['high'],candle['low']
         long=result['side']=='LONG'
         entry_hit=low<=result['entry']<=high
@@ -505,27 +526,93 @@ def reconcile_signal(row, candles, source='Exchange spot · 1M OHLC'):
         if status in TERMINAL_OBSERVATIONS:
             break
     if cursor<bars[-1]['ts']+60000 and status not in TERMINAL_OBSERVATIONS:
-        gap=True
+        return unresolved_history(result,first_full_minute)
     result['status']=status
     result['checked_until_ms']=cursor
-    result['coverage']='GAP' if gap else 'COMPLETE (EXCEPT ISSUANCE MINUTE)'
+    result['coverage']='COMPLETE (EXCEPT ISSUANCE MINUTE)'
     note='Completed 1-minute high/low; candle close time shown, not exact touch or execution time.'
     if issued_ms%60000:
         note+=' Partial issuance minute excluded.'
-    if gap:
-        note+=' Earlier or intermediate candle history missing: event ordering may be incomplete.'
     result['verification_note']=note
     return result
 
 
-def record_signal_log(symbol, asset, previous_direction, candles=None):
+async def historical_candles(symbol,start,end):
+    # One fixed UTC day per request. Cache old complete days, limit memory and concurrent pulls.
+    key=(symbol,start,end)
+    async with HISTORY_LOCK:
+        if key in HISTORY_CACHE:return HISTORY_CACHE[key]
+        contract='PF_XBTUSD' if symbol=='BTCUSDT' else 'PF_ETHUSD'
+        url=f'https://futures.kraken.com/api/charts/v1/trade/{contract}/1m'
+        async with httpx.AsyncClient(timeout=6) as client:
+            response=await client.get(url,params={'from':start//1000,'to':end//1000})
+            response.raise_for_status()
+            bars=[x for x in parse_kraken_futures_candles(response.json()) if start<=x['ts']<=end]
+        if end < int(time.time()*1000)-120000 and len(bars)==(end-start)//60000+1:
+            HISTORY_CACHE[key]=bars
+            if len(HISTORY_CACHE)>40:HISTORY_CACHE.pop(next(iter(HISTORY_CACHE)))
+        return bars
+
+
+async def replay_journal_rows(symbol,rows,live_candles,source):
+    """Use contiguous post-issuance history; a gap cannot fabricate a terminal outcome."""
+    results=[dict(x) for x in rows]
+    if 'Kraken Futures' not in source:
+        return [reconcile_signal(x,live_candles,source) for x in results]
+    latest=int(time.time()*1000)//60000*60000-60000
+    live_start=min((x['ts'] for x in live_candles or []),default=latest+60000)
+    active=[]
+    for i,row in enumerate(results):
+        if verified_terminal(row):continue
+        first=issuance_cursor(row)
+        cursor=first if needs_full_replay(row) else max(first,int(row.get('checked_until_ms') or first))
+        if cursor<latest-30*86400000 or cursor>latest+60000:
+            results[i]=unresolved_history(row,first);continue
+        active.append(i)
+    # Resume from verified cursors, fetch at most two days per request; terminal rows end immediately.
+    for _ in range(2):
+        pending=[i for i in active if not verified_terminal(results[i]) and
+           (issuance_cursor(results[i]) if needs_full_replay(results[i]) else int(results[i].get('checked_until_ms') or issuance_cursor(results[i])))<live_start]
+        if not pending:break
+        start=min(issuance_cursor(results[i]) if needs_full_replay(results[i]) else int(results[i].get('checked_until_ms') or issuance_cursor(results[i])) for i in pending)
+        end=min((start//86400000+1)*86400000-60000,latest,live_start-60000)
+        try:
+            backfill=await historical_candles(symbol,start,end)
+        except Exception as exc:
+            LOG.warning('HISTORICAL_REPLAY_UNAVAILABLE symbol=%s error=%s',symbol,type(exc).__name__)
+            for i in pending:results[i]=unresolved_history(results[i],issuance_cursor(results[i]))
+            break
+        for i in pending:
+            cursor=issuance_cursor(results[i]) if needs_full_replay(results[i]) else int(results[i].get('checked_until_ms') or issuance_cursor(results[i]))
+            if cursor<=end:results[i]=reconcile_signal(results[i],backfill,source)
+    for i in active:
+        row=results[i]
+        if verified_terminal(row):continue
+        cursor=issuance_cursor(row) if needs_full_replay(row) else int(row.get('checked_until_ms') or issuance_cursor(row))
+        if cursor>=live_start:
+            results[i]=reconcile_signal(row,live_candles,source)
+        elif not needs_full_replay(row):
+            results[i]={**row,'coverage':'BACKFILL PENDING','verification_note':'Earlier candles verified; remaining history is being fetched.'}
+    return results
+
+
+def journal_rows_for_replay(symbol):
+    with open_db() as db:
+        db.row_factory=sqlite3.Row
+        return [dict(x) for x in db.execute('SELECT * FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 5',(symbol,))]
+
+
+def record_signal_log(symbol, asset, previous_direction, candles=None, repaired_rows=None):
     """Five newest distinct paper entries per asset, FIFO; preserve their outcomes."""
     now=datetime.now(timezone.utc)
     with open_db() as db:
         db.row_factory=sqlite3.Row
         existing=list(db.execute("SELECT * FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 5",(symbol,)))
+        reconciled=[]
+        repaired={x['id']:x for x in (repaired_rows or []) if 'id' in x}
         for row in existing:
-            observed=reconcile_signal(row,candles,asset.get('observation_source','Exchange spot · 1M OHLC'))
+            observed=repaired.get(row['id']) or reconcile_signal(row,candles,asset.get('observation_source','Exchange spot · 1M OHLC'))
+            reconciled.append(observed)
             db.execute('''UPDATE signals SET status=?,checked_until_ms=?,observed_at=?,
                           observation_source=?,coverage=?,verification_note=? WHERE id=?''',
                        (observed['status'],observed.get('checked_until_ms'),observed.get('observed_at'),
@@ -533,14 +620,16 @@ def record_signal_log(symbol, asset, previous_direction, candles=None):
                         observed.get('verification_note'),row['id']))
         direction=asset['direction']
         levels=asset['levels']
-        if levels and direction in ('LONG CANDIDATE','SHORT CANDIDATE'):
-            last=existing[0] if existing else None
+        active=next((row for row in reconciled if not verified_terminal(row)),None)
+        asset['journal_entry_state']='NO SETUP'
+        if active:
+            asset['journal_entry_state']='HOLD '+active['side']
+            asset['active_signal']={k:active.get(k) for k in ('side','entry','stop','tp1','tp2','tp3','status','ts')}
+        elif levels and direction in ('LONG CANDIDATE','SHORT CANDIDATE'):
             side='LONG' if direction.startswith('LONG') else 'SHORT'
             candle_ts=asset.get('signal_candle_ts')
-            # One signal per completed 15M trigger candle, never repeated by 2M polling.
-            # Each subsequent qualifying candle can create a new journal entry.
-            seen=bool(candle_ts is not None and any(row['candle_ts']==candle_ts and row['side']==side and row['strategy_version']==STRATEGY_VERSION for row in existing))
-            # No time-based cooldown: new qualifying candle may trigger immediately.
+            seen=candle_ts is None or any(row.get('candle_ts')==candle_ts and row.get('side')==side for row in reconciled)
+            asset['journal_entry_state']='ALREADY RECORDED' if seen else 'NEW PAPER '+side
             if not seen:
                 db.execute('INSERT INTO signals(ts,symbol,side,entry,stop,tp1,tp2,tp3,bias,timing,status,strategy_version,candle_ts,model_score,setup_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            (now.isoformat(),symbol,side,levels['entry'],levels['stop'],
@@ -1717,8 +1806,11 @@ async def refresh():
             journal_failures.add(symbol)
             continue
         try:
+            previous_rows=await asyncio.to_thread(journal_rows_for_replay,symbol)
+            repaired=await replay_journal_rows(symbol,previous_rows,result.get('_observation_candles'),
+                result.get('observation_source','Exchange spot · 1M OHLC'))
             journal_rows[symbol]=await asyncio.to_thread(record_signal_log,symbol,result,
-                STATE['previous_direction'].get(symbol),result.get('_observation_candles'))
+                STATE['previous_direction'].get(symbol),result.get('_observation_candles'),repaired)
         except Exception as exc:
             LOG.warning('PAPER_JOURNAL_WRITE_FAILED symbol=%s error_type=%s',symbol,type(exc).__name__)
             journal_failures.add(symbol)
@@ -1739,6 +1831,7 @@ async def refresh():
                 if symbol in journal_rows:
                     STATE['signal_log'][symbol]=journal_rows[symbol]
                 if symbol in journal_failures:
+                    result['journal_entry_state']='JOURNAL UNAVAILABLE'
                     STATE['source_errors'][symbol]='Paper journal unavailable; new signals are not persisted'
                     STATE['signal_log'][symbol]=STATE['signal_log'].get(symbol,[])
                 STATE['previous_direction'][symbol]=result['direction']
@@ -2152,7 +2245,7 @@ async def reconcile_cached_signals(request: Request):
         async with LOCK:
             candles=STATE['observation_candles'].get(symbol)
             source=STATE['assets'].get(symbol,{}).get('observation_source','Exchange spot · 1M OHLC')
-        results=[reconcile_signal({**row,'status':row['status'] or 'TRACKING'},candles,source) for row in cleaned]
+        results=await replay_journal_rows(symbol,[{**row,'status':row['status'] or 'TRACKING'} for row in cleaned],candles,source)
         for row in results:
             row['history_source']='BROWSER RECOVERED'
         return {'rows':results}
