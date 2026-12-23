@@ -92,13 +92,18 @@ function renderDecision(asset,stale){
   $('gate-result').textContent=stale?'FEED STALE':
     'LONG '+(asset.long_score_v13??'—')+' / SHORT '+(asset.short_score_v13??'—')+
     ' · Bias '+(asset.market_bias_v13||'NEUTRAL')+' · '+passed+'/'+checks.length+' checks';
+  const held=!stale&&asset.active_signal;
   const confirmed=!stale&&['LONG CANDIDATE','SHORT CANDIDATE'].includes(asset.direction)&&asset.levels;
   const watching=!stale&&!confirmed&&['LONG','SHORT'].includes(asset.watch_direction)&&asset.watch_levels;
   const status=$('signal-status');
   status.className='signal-status';
-  if(confirmed){
+  if(held){
+    status.textContent=held.status==='UNVERIFIED HISTORY'?'HISTORY UNVERIFIED':'HOLD '+held.side;
+    status.classList.add(held.side==='LONG'?'long':'short');
+    $('signal-reason').textContent='Existing paper position: '+held.status+'. No duplicate entry. Current bias: '+(asset.market_bias_v13||'NEUTRAL');
+  }else if(confirmed){
     const long=asset.direction==='LONG CANDIDATE';
-    status.textContent=long?'PAPER LONG':'PAPER SHORT';
+    status.textContent=asset.journal_entry_state==='JOURNAL UNAVAILABLE'?(long?'WATCH LONG · UNSAVED':'WATCH SHORT · UNSAVED'):asset.journal_entry_state==='ALREADY RECORDED'?'ENTRY ALREADY RECORDED':long?'PAPER LONG':'PAPER SHORT';
     status.classList.add(long?'long':'short');
     $('signal-reason').textContent=asset.setup_reason;
   }else if(watching){
@@ -110,11 +115,11 @@ function renderDecision(asset,stale){
     status.classList.add('wait');
     $('signal-reason').textContent=stale?'Last observation is too old. No new paper setup until refreshed.':(asset.setup_reason||'No qualified market evidence yet.');
   }
-  const levels=confirmed?asset.levels:watching?asset.watch_levels:null;
+  const levels=held?held:confirmed?asset.levels:watching?asset.watch_levels:null;
   for(const id of ['entry','stop','tp1','tp2','tp3']) $(id).textContent=usd(levels?.[id]);
-  $('plan-status').textContent=confirmed?'PAPER CANDIDATE':watching?'CONDITIONAL WATCH':'NO SETUP';
+  $('plan-status').textContent=held?'EXISTING POSITION':confirmed?(asset.journal_entry_state==='JOURNAL UNAVAILABLE'?'UNSAVED RESEARCH':'PAPER CANDIDATE'):watching?'CONDITIONAL WATCH':'NO SETUP';
   $('plan-status').className='badge'+(confirmed?' green':watching?' amber':'');
-  $('plan-reason').textContent=confirmed?'Market-price paper observation. ATR/swing stop, 1.2R / 2R / 3R targets; no fill or profitability claim.':watching?'ENTRY is a future trigger, NOT a market order. Wait for a new qualifying signal before treating this as active.':(asset.setup_reason||'Market evidence is mixed.');
+  $('plan-reason').textContent=held?'Existing position levels retained until a verified terminal outcome.':confirmed?'Market-price paper observation. ATR/swing stop, 1.2R / 2R / 3R targets; no fill or profitability claim.':watching?'ENTRY is a future trigger, NOT a market order. Wait for a new qualifying signal before treating this as active.':(asset.setup_reason||'Market evidence is mixed.');
   const replay=asset.model_replay||{};
   $('replay-summary').textContent=replay.trades>0
     ?'SHORT HISTORICAL REPLAY · '+replay.trades+' simulated trades / '+replay.lookback_days+' days · '+replay.win_rate_pct+'% net-positive · '+(replay.net_r>0?'+':'')+replay.net_r+'R after assumed '+replay.cost_bps+'-bp round-trip costs. NOT out-of-sample validation.'
@@ -244,7 +249,7 @@ async function reconcileBrowserHistory(){
       try{
         const response=await fetch('/api/reconcile-cached-signals',{
           method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
-          signal:AbortSignal.timeout(12000),body:JSON.stringify({symbol,rows:orphan})
+          signal:AbortSignal.timeout(20000),body:JSON.stringify({symbol,rows:orphan})
         });
         if(!response.ok)throw new Error('Verification feed unavailable');
         checked=(await response.json()).rows||[];
@@ -266,7 +271,7 @@ function renderSignalLog(){
   $('signal-log-symbol').textContent=selected.startsWith('BTC')?'BTC':'ETH';
   const rows=signalLogRows();
   $('signal-log').innerHTML=rows.length?rows.map(row=>{
-    const unverified=row.status==='TRACKING' && ['GAP','FEED UNAVAILABLE'].includes(row.coverage);
+    const unverified=['GAP','FEED UNAVAILABLE','BACKFILL PENDING'].includes(row.coverage);
     const label=unverified?'UNVERIFIED HISTORY':row.status;
     const detail=row.observed_at?'Observed in 1M bar ending '+utcStamp(row.observed_at):
       row.checked_until_ms?'1M checked to '+utcStamp(new Date(row.checked_until_ms).toISOString()):'Awaiting 1M verification';
