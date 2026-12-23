@@ -27,18 +27,21 @@ DB_PATH = Path(os.getenv('DB_PATH', str(ROOT / 'signals.db')))
 SYMBOLS = ('BTCUSDT', 'ETHUSDT')
 LOG = logging.getLogger('market')
 logging.basicConfig(level=logging.INFO)
-STRATEGY_VERSION = '0.13.6'
+STRATEGY_VERSION = '0.13.7'
 STATE = {'updated': None, 'assets': {}, 'macro': {}, 'source_errors': {}, 'wintermute': [], 'decision_log': {}, 'signal_log': {}, 'previous_direction': {}, 'liquidity_monitor': {}, 'liquidity_history': {}, 'observation_candles': {}, 'version': STRATEGY_VERSION, 'etf': {'status':'pending','assets':{},'updated':None}}
 LOCK = asyncio.Lock()
 MACRO_CACHE = {'expires': 0, 'value': {}}
 REPLAY_CACHE = {}
+JOURNAL_READY = False
+STATE['journal_status'] = 'PENDING'
 
 
 class DatabaseConnection:
     """SQLite for local development; PostgreSQL for durable Render storage."""
     def __init__(self):
         self.pg=bool(os.getenv('DATABASE_URL'))
-        self.connection=(psycopg.connect(os.environ['DATABASE_URL'],row_factory=dict_row)
+        self.connection=(psycopg.connect(os.environ['DATABASE_URL'],row_factory=dict_row,
+                                          connect_timeout=5, options='-c statement_timeout=10000 -c lock_timeout=5000')
                          if self.pg else sqlite3.connect(DB_PATH))
     def __enter__(self):
         self.connection.__enter__()
@@ -94,6 +97,21 @@ def init_db():
         for symbol in SYMBOLS:
             db.execute('DELETE FROM signals WHERE symbol=? AND id NOT IN (SELECT id FROM signals WHERE symbol=? ORDER BY id DESC LIMIT 5)',(symbol,symbol))
         db.execute('CREATE TABLE IF NOT EXISTS wintermute (id '+('BIGSERIAL PRIMARY KEY' if db.pg else 'INTEGER PRIMARY KEY')+', ts TEXT, signal TEXT, note TEXT)')
+
+
+async def ensure_journal_ready():
+    """Do not make web startup depend on the database; retry on each refresh."""
+    global JOURNAL_READY
+    if not JOURNAL_READY:
+        try:
+            await asyncio.to_thread(init_db)
+        except Exception as exc:
+            LOG.warning('JOURNAL_INIT_FAILED error_type=%s', type(exc).__name__)
+            STATE['journal_status'] = 'UNAVAILABLE'
+            return False
+        JOURNAL_READY = True
+    STATE['journal_status'] = 'ONLINE'
+    return True
 
 
 def record_wintermute_unavailable():
@@ -1684,9 +1702,29 @@ async def fetch_asset(client,symbol,macro=None):
 
 
 async def refresh():
+    global JOURNAL_READY
+    journal_ready = await ensure_journal_ready()
     async with httpx.AsyncClient(headers={'User-Agent':'BTC-Intelligence/0.7'}) as client:
         macro=await fetch_macro(client)
         results=await asyncio.gather(*(fetch_asset(client,s,macro) for s in SYMBOLS),return_exceptions=True)
+    # Database work runs outside the state lock, so /api/state stays responsive.
+    journal_rows = {}
+    journal_failures = set()
+    for symbol,result in zip(SYMBOLS,results):
+        if isinstance(result,Exception):
+            continue
+        if not journal_ready:
+            journal_failures.add(symbol)
+            continue
+        try:
+            journal_rows[symbol]=await asyncio.to_thread(record_signal_log,symbol,result,
+                STATE['previous_direction'].get(symbol),result.get('_observation_candles'))
+        except Exception as exc:
+            LOG.warning('PAPER_JOURNAL_WRITE_FAILED symbol=%s error_type=%s',symbol,type(exc).__name__)
+            journal_failures.add(symbol)
+            JOURNAL_READY = False
+    if journal_failures:
+        STATE['journal_status'] = 'UNAVAILABLE'
     async with LOCK:
         for symbol,result in zip(SYMBOLS,results):
             if isinstance(result,Exception):
@@ -1698,12 +1736,10 @@ async def refresh():
                 STATE['observation_candles'][symbol]=candles
                 STATE['assets'][symbol]=result
                 STATE['source_errors'].pop(symbol,None)
-                try:
-                    STATE['signal_log'][symbol]=record_signal_log(symbol,result,previous,candles)
-                except Exception:
-                    LOG.exception('PAPER_JOURNAL_WRITE_FAILED symbol=%s direction=%s',symbol,result.get('direction'))
-                    STATE['source_errors'][symbol]='Paper journal write failed; signal not persisted'
-                    # Do not prevent other assets or refresh data from updating.
+                if symbol in journal_rows:
+                    STATE['signal_log'][symbol]=journal_rows[symbol]
+                if symbol in journal_failures:
+                    STATE['source_errors'][symbol]='Paper journal unavailable; new signals are not persisted'
                     STATE['signal_log'][symbol]=STATE['signal_log'].get(symbol,[])
                 STATE['previous_direction'][symbol]=result['direction']
                 liquidity_history=STATE['liquidity_history'].setdefault(symbol,[])
@@ -1929,9 +1965,10 @@ async def loop():
 async def wintermute_loop():
     while True:
         try:
-            observations = record_wintermute_unavailable()
-            async with LOCK:
-                STATE['wintermute'] = observations
+            if JOURNAL_READY:
+                observations = await asyncio.to_thread(record_wintermute_unavailable)
+                async with LOCK:
+                    STATE['wintermute'] = observations
         except Exception:
             LOG.exception('Wintermute observation logging error')
         await asyncio.sleep(300)
@@ -1939,7 +1976,7 @@ async def wintermute_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    init_db()
+    # A missing, expired or unreachable database must not prevent HTTP startup.
     task=asyncio.create_task(loop())
     wintermute_task=asyncio.create_task(wintermute_loop())
     etf_task=asyncio.create_task(etf_loop())
@@ -2050,7 +2087,7 @@ async def futures_feed_check():
 
 
 @app.get('/api/health')
-async def health(): return {'ok':True,'version':STATE['version'],'updated':STATE['updated'],'assets_live':list(STATE['assets'])}
+async def health(): return {'ok':True,'version':STATE['version'],'updated':STATE['updated'],'assets_live':list(STATE['assets']),'journal_status':STATE['journal_status']}
 
 @app.get('/api/state')
 async def state():
@@ -2124,12 +2161,21 @@ async def reconcile_cached_signals(request: Request):
 
 @app.get('/api/signals')
 async def signals():
-    with open_db() as db:
-        db.row_factory=sqlite3.Row
-        return {'signals':[dict(r) for r in db.execute('SELECT * FROM signals ORDER BY id DESC LIMIT 50')]}
+    if not JOURNAL_READY:
+        return JSONResponse({'error':'Paper signal journal unavailable'},status_code=503)
+    def read_signals():
+        with open_db() as db:
+            db.row_factory=sqlite3.Row
+            return {'signals':[dict(r) for r in db.execute('SELECT * FROM signals ORDER BY id DESC LIMIT 50')]}
+    try:
+        return await asyncio.to_thread(read_signals)
+    except Exception as exc:
+        LOG.warning('JOURNAL_READ_FAILED error_type=%s',type(exc).__name__)
+        return JSONResponse({'error':'Paper signal journal unavailable'},status_code=503)
 
 
 @app.get('/api/wintermute')
 async def wintermute():
     async with LOCK:
         return {'observations':list(STATE['wintermute']),'has_verified_trade_feed':False}
+
